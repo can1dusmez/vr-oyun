@@ -1,0 +1,596 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Maymun Ussu VR</title>
+<style>body{margin:0;overflow:hidden;background:#14283a}canvas{display:block}</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+</head>
+<body>
+<div id="status" style="position:fixed;top:0;left:0;right:0;z-index:9;padding:12px;background:#000a;color:#fff;font:16px sans-serif;white-space:pre-wrap">Yükleniyor...</div>
+<script>
+const show = t => document.getElementById('status').textContent = 'HATA: ' + t;
+addEventListener('error', e => show(e.message || 'Bir dosya yüklenemedi'), true);
+addEventListener('unhandledrejection', e => show(String(e.reason)));
+setTimeout(() => { if (!window.ready) show('Oyun 15 saniyede açılmadı. İnterneti kontrol et.'); }, 15000);
+</script>
+<script type="module">
+import * as THREE from 'three';
+import {VRButton} from 'three/addons/webxr/VRButton.js';
+import {mergeGeometries} from 'three/addons/utils/BufferGeometryUtils.js';
+// Saf fizik: dünya = zemin yüksekliği + kutular + dikey silindirler
+// Saf fizik: dünya = zemin yüksekliği + kutular + dikey silindirler
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const V = (x = 0, y = 0, z = 0) => ({x, y, z});
+const add = (a, b) => V(a.x + b.x, a.y + b.y, a.z + b.z);
+const sub = (a, b) => V(a.x - b.x, a.y - b.y, a.z - b.z);
+const mul = (a, s) => V(a.x * s, a.y * s, a.z * s);
+const len = a => Math.hypot(a.x, a.y, a.z);
+
+// Küreyi çarpıştırıcılardan dışarı iter. near: bir yüzeye değiyor/yakın mı
+function resolve(world, p, r, margin = 0) {
+  const o = V(p.x, p.y, p.z);
+  let hit = false;
+  for (let pass = 0; pass < 2; pass++) {
+    if (world.ground !== null && o.y - r < world.ground + margin) {
+      if (o.y - r < world.ground) o.y = world.ground + r;
+      hit = true;
+    }
+    for (const c of world.colliders) {
+      if (c.type === 'box') {
+        const q = V(clamp(o.x, c.min.x, c.max.x), clamp(o.y, c.min.y, c.max.y), clamp(o.z, c.min.z, c.max.z));
+        const d = sub(o, q), l = len(d);
+        if (l >= r + margin) continue;
+        hit = true;
+        if (l > 1e-6) {
+          if (l < r) Object.assign(o, add(q, mul(d, r / l)));
+        } else { // merkez kutunun içinde: en yakın yüzden çıkar
+          let best = Infinity, axis, val;
+          for (const k of ['x', 'y', 'z']) {
+            if (o[k] - c.min[k] < best) { best = o[k] - c.min[k]; axis = k; val = c.min[k] - r; }
+            if (c.max[k] - o[k] < best) { best = c.max[k] - o[k]; axis = k; val = c.max[k] + r; }
+          }
+          o[axis] = val;
+        }
+      } else { // silindir: x,z merkez, y0..y1
+        const dx = o.x - c.x, dz = o.z - c.z, h = Math.hypot(dx, dz);
+        const k = h > c.r ? c.r / h : 1;
+        const q = V(c.x + dx * k, clamp(o.y, c.y0, c.y1), c.z + dz * k);
+        const d = sub(o, q), l = len(d);
+        if (l >= r + margin) continue;
+        hit = true;
+        if (l > 1e-6) {
+          if (l < r) Object.assign(o, add(q, mul(d, r / l)));
+        } else {
+          const side = c.r - h, top = c.y1 - o.y;
+          if (top < side) o.y = c.y1 + r;
+          else {
+            const n = h > 1e-6 ? (c.r + r) / h : 0;
+            o.x = n ? c.x + dx * n : c.x + c.r + r;
+            o.z = c.z + dz * n;
+          }
+        }
+      }
+    }
+  }
+  return {pos: o, hit};
+}
+
+const HAND_R = 0.09, BODY_R = 0.28, HEAD_R = 0.18, GRAVITY = 9.8;
+const BOOST = 1.7, MAX_SPEED = 9;
+// son hareketlerdeki en hızlı 4 karelik itiş
+function bestPush(history) {
+  let best = V();
+  for (let i = 0; i < history.length; i++) {
+    const part = history.slice(Math.max(0, i - 3), i + 1);
+    const t = part.reduce((a, e) => a + e.dt, 0);
+    if (t < 0.03) continue;
+    const v = mul(part.reduce((a, e) => add(a, e.d), V()), 1 / t);
+    if (len(v) > len(best)) best = v;
+  }
+  return best;
+}
+function launch(P, v) {
+  const sp = len(v);
+  P.vel = sp > 0.6 ? mul(v, Math.min(BOOST, MAX_SPEED / sp)) : v;
+  P.history = []; P.touching = false;
+}
+
+function newPlayer(spawn) {
+  return {pos: V(spawn.x, spawn.y, spawn.z), vel: V(), hands: [{anchor: null}, {anchor: null}], history: [], touching: false};
+}
+
+// pos = oyuncunun ayak noktası. hands: [{offset (pos'a göre), grip}], head: offset
+function step(player, world, input, dt) {
+  const P = player, start = V(P.pos.x, P.pos.y, P.pos.z), was = P.touching;
+  const inWater = world.water !== null && P.pos.y + 0.35 < world.water;
+  if (!was) P.vel.y -= GRAVITY * dt;
+  if (inWater) { // suda batma yok, yumuşak yüzme
+    P.vel.y += (GRAVITY + (world.water - P.pos.y - 0.35) * 8) * dt;
+    P.vel = mul(P.vel, Math.pow(0.25, dt));
+  }
+  P.cooldown = Math.max(0, (P.cooldown || 0) - dt);
+  const move = was ? V(0, -GRAVITY * dt * dt * 4, 0) : mul(P.vel, dt);
+  P.pos = add(P.pos, move);
+
+  const pushes = [];
+  input.hands.forEach((h, i) => {
+    const s = P.hands[i], target = add(P.pos, h.offset);
+    const r = resolve(world, target, HAND_R, h.grip ? 0.1 : 0);
+    if (s.anchor) {
+      const stretched = len(sub(s.anchor, target)) > 0.7;
+      if ((!r.hit && !h.grip) || stretched) s.anchor = null;
+    }
+    if (P.cooldown && !h.grip) s.anchor = null; // zıplarken eller yapışmaz
+    else if (!s.anchor && r.hit) s.anchor = r.pos;
+    if (s.anchor) pushes.push(sub(s.anchor, target));
+    // suda kürek çekme
+    else if (inWater && s.last) {
+      const stroke = sub(h.offset, s.last);
+      P.vel = sub(P.vel, mul(stroke, 2.2));
+    }
+    s.last = V(h.offset.x, h.offset.y, h.offset.z);
+  });
+
+  if (pushes.length) {
+    P.pos = add(P.pos, mul(pushes.reduce(add, V()), 1 / pushes.length));
+  }
+
+  // gövde ve kafa duvarlardan geçemez
+  let bodyHit = false;
+  for (const [off, r] of [[add(input.head, V(0, -0.45, 0)), BODY_R], [input.head, HEAD_R]]) {
+    const c = add(P.pos, off), res = resolve(world, c, r);
+    if (res.hit) {
+      const d = sub(res.pos, c);
+      P.pos = add(P.pos, d);
+      const l = len(d);
+      if (l > 1e-6) {
+        bodyHit = true;
+        const n = mul(d, 1 / l), vn = P.vel.x * n.x + P.vel.y * n.y + P.vel.z * n.z;
+        if (vn < 0) P.vel = sub(P.vel, mul(n, vn));
+      }
+    }
+  }
+
+  if (pushes.length) {
+    P.history.push({d: sub(P.pos, start), dt});
+    if (P.history.length > 14) P.history.shift();
+    P.vel = V();
+    P.touching = true;
+    // yukarı hızlı itip yavaşlayınca fırla
+    const peak = bestPush(P.history), now = (P.pos.y - start.y) / dt;
+    if (!input.hands.some(h => h.grip) && peak.y > 1.1 && now < peak.y * 0.5) {
+      launch(P, peak);
+      P.cooldown = 0.25;
+      P.hands.forEach(h => h.anchor = null);
+    }
+  } else {
+    if (was && P.history.length) launch(P, bestPush(P.history));
+    P.history = [];
+    P.touching = false;
+    if (bodyHit) { const f = Math.pow(0.03, dt); P.vel.x *= f; P.vel.z *= f; }
+  }
+  return P;
+}
+
+
+const renderer = new THREE.WebGLRenderer({antialias: false, powerPreference: 'high-performance'});
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+renderer.xr.setFramebufferScaleFactor(0.8);
+renderer.xr.setFoveation(1);
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.05, 300);
+camera.position.set(0, 1.5, 0);
+const rig = new THREE.Group();
+rig.add(camera);
+scene.add(rig);
+addEventListener('resize', () => {
+  if (renderer.xr.isPresenting) return;
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---------- Kayıt ----------
+const save = {coins: 0, day: '', color: 0xc4622d, owned: [], worn: []};
+try { Object.assign(save, JSON.parse(localStorage.getItem('maymun') || '{}')); } catch {}
+const store = () => { try { localStorage.setItem('maymun', JSON.stringify(save)); } catch {} };
+
+// ---------- Maymun modeli (özgün tasarım) ----------
+const mats = new Map();
+const mat = c => { if (!mats.has(c)) mats.set(c, new THREE.MeshLambertMaterial({color: c})); return mats.get(c); };
+function mesh(geo, color, parent, x = 0, y = 0, z = 0) {
+  const m = new THREE.Mesh(geo, mat(color));
+  m.position.set(x, y, z); parent.add(m); return m;
+}
+const ball = r => new THREE.SphereGeometry(r, 10, 8);
+const cube = (w, h, d) => new THREE.BoxGeometry(w, h, d);
+const tube = (a, b, h, n = 10) => new THREE.CylinderGeometry(a, b, h, n);
+const up = new THREE.Vector3(0, 1, 0);
+const CREAM = 0xf3dfb8, DARK = 0x24150f;
+
+function makeMonkey(color, withHead = true) {
+  const g = new THREE.Group(), head = new THREE.Group(), body = new THREE.Group();
+  const fur = new THREE.MeshLambertMaterial({color});
+  const furry = (geo, parent, x, y, z) => { const m = mesh(geo, 0, parent, x, y, z); m.material = fur; return m; };
+  if (withHead) {
+    furry(ball(0.17), head, 0, 0, 0).scale.set(1.1, 0.95, 1);
+    for (let i = 0; i < 3; i++) { // tepe saçı
+      const t = furry(new THREE.ConeGeometry(0.035, 0.15, 6), head, (i - 1) * 0.045, 0.19 - Math.abs(i - 1) * 0.02, -0.02);
+      t.rotation.z = (1 - i) * 0.5;
+    }
+    for (const s of [-1, 1]) {
+      mesh(ball(0.085), CREAM, head, s * 0.085, -0.06, -0.11).scale.set(1, 0.85, 0.75); // tombul yanak
+      furry(ball(0.075), head, s * 0.17, 0.11, 0.01).scale.z = 0.45; // üstte yuvarlak kulak
+      mesh(ball(0.04), CREAM, head, s * 0.17, 0.11, -0.025).scale.z = 0.4;
+      mesh(ball(0.03), DARK, head, s * 0.065, 0.035, -0.162).scale.set(0.8, 1.3, 0.5);
+      mesh(ball(0.008), 0xffffff, head, s * 0.058, 0.055, -0.18);
+    }
+    mesh(ball(0.028), 0x8a3f33, head, 0, -0.025, -0.185).scale.set(1.3, 0.8, 0.7);
+    mesh(cube(0.06, 0.012, 0.012), DARK, head, 0, -0.095, -0.175);
+  }
+  furry(ball(0.2), body, 0, 0, 0).scale.set(1, 1.2, 0.85);
+  mesh(new THREE.TorusGeometry(0.06, 0.016, 6, 14), CREAM, body, 0, 0.04, -0.172); // karın halkası
+  for (let i = 0; i < 9; i++) { // kıvrık kuyruk
+    const a = i * 0.55;
+    furry(ball(0.05 - i * 0.003), body, 0, -0.15 + (1 - Math.cos(a)) * 0.14, 0.18 + Math.sin(a) * 0.17);
+  }
+  const hands = [], arms = [];
+  for (let i = 0; i < 2; i++) {
+    const h = new THREE.Group();
+    furry(ball(0.075), h, 0, 0, 0).scale.set(1.1, 0.65, 1.1);
+    for (let f = -1; f <= 1; f++) furry(ball(0.032), h, f * 0.048, 0, -0.095).scale.z = 1.7;
+    furry(ball(0.032), h, (i ? -1 : 1) * 0.085, 0, -0.015).scale.x = 1.5;
+    mesh(ball(0.045), CREAM, h, 0, -0.035, -0.01).scale.y = 0.4;
+    const a = furry(tube(0.038, 0.05, 1, 8), g, 0, 0, 0);
+    g.add(h); hands.push(h); arms.push(a);
+  }
+  g.add(head, body);
+  return {g, head, body, hands, arms, fur, extras: []};
+}
+function poseMonkey(m) {
+  const yaw = new THREE.Euler().setFromQuaternion(m.head.quaternion, 'YXZ').y;
+  m.body.rotation.y = yaw;
+  const back = new THREE.Vector3(0, 0, m.own ? 0.17 : 0.03).applyAxisAngle(up, yaw);
+  m.body.position.copy(m.head.position).add(back).y -= 0.4;
+  m.hands.forEach((h, i) => {
+    const shoulder = new THREE.Vector3(i ? 0.18 : -0.18, -0.28, 0.05).applyAxisAngle(up, yaw).add(m.head.position);
+    const d = h.position.clone().sub(shoulder), a = m.arms[i];
+    a.position.copy(shoulder).addScaledVector(d, 0.5);
+    a.scale.y = Math.max(d.length(), 0.01);
+    a.quaternion.setFromUnitVectors(up, d.normalize());
+  });
+}
+
+// ---------- Kozmetikler ----------
+const items = [
+  {id: 'kep', name: 'Mavi Kep', price: 100, on: 'head', make(g) {
+    mesh(tube(0.09, 0.14, 0.09), 0x2466d1, g, 0, 0.17, 0); mesh(cube(0.16, 0.02, 0.12), 0x2466d1, g, 0, 0.14, -0.17); }},
+  {id: 'tac', name: 'Taç', price: 300, on: 'head', make(g) {
+    mesh(tube(0.11, 0.1, 0.07), 0xffc928, g, 0, 0.19, 0);
+    for (let i = 0; i < 6; i++) mesh(new THREE.ConeGeometry(0.025, 0.08, 5), 0xffc928, g, Math.cos(i) * 0.09, 0.26, Math.sin(i) * 0.09); }},
+  {id: 'silindir', name: 'Uzun Şapka', price: 200, on: 'head', make(g) {
+    mesh(tube(0.17, 0.17, 0.02), 0x15151a, g, 0, 0.16, 0); mesh(tube(0.1, 0.1, 0.2), 0x15151a, g, 0, 0.27, 0);
+    mesh(tube(0.103, 0.103, 0.04), 0xd1242f, g, 0, 0.19, 0); }},
+  {id: 'gozluk', name: 'Gözlük', price: 100, on: 'head', make(g) {
+    for (const s of [-1, 1]) mesh(new THREE.TorusGeometry(0.043, 0.009, 6, 14), 0x19d3c5, g, s * 0.065, 0.035, -0.195);
+    mesh(cube(0.05, 0.01, 0.01), 0x19d3c5, g, 0, 0.04, -0.195); }},
+  {id: 'atki', name: 'Atkı', price: 100, on: 'body', make(g) {
+    mesh(new THREE.TorusGeometry(0.13, 0.04, 8, 16), 0xe63946, g, 0, 0.18, 0).rotation.x = Math.PI / 2;
+    mesh(cube(0.07, 0.2, 0.03), 0xe63946, g, 0.08, 0.07, -0.18); }},
+  {id: 'canta', name: 'Sırt Çantası', price: 200, on: 'body', make(g) {
+    mesh(cube(0.26, 0.28, 0.13), 0x3a8f4a, g, 0, 0.03, 0.22); mesh(cube(0.18, 0.1, 0.03), 0x2d6e3a, g, 0, -0.04, 0.3); }}
+];
+function dress(m) {
+  m.extras.forEach(e => e.removeFromParent()); m.extras = [];
+  for (const it of items) if (save.worn.includes(it.id) && !(m.own && it.on === 'head')) {
+    const g = new THREE.Group(); it.make(g); m[it.on].add(g); m.extras.push(g);
+  }
+}
+
+const me = makeMonkey(save.color, false);
+me.own = true; scene.add(me.g);
+const mirror = makeMonkey(save.color); scene.add(mirror.g); // seçimlerini gösteren manken
+
+// ---------- Üs haritası ----------
+const world = {ground: 0, water: null, colliders: []};
+const level = new THREE.Group(); scene.add(level);
+function box(x, y, z, w, h, d, color, solid = true) {
+  mesh(cube(w, h, d), color, level, x, y, z);
+  if (solid) world.colliders.push({type: 'box', min: V(x - w / 2, y - h / 2, z - d / 2), max: V(x + w / 2, y + h / 2, z + d / 2)});
+}
+function cyl(x, z, r, y0, y1, color) {
+  mesh(tube(r, r, y1 - y0, 12), color, level, x, (y0 + y1) / 2, z);
+  world.colliders.push({type: 'cyl', x, z, r, y0, y1});
+}
+function glow(x, y, z, w, h, d, color) {
+  const m = new THREE.Mesh(cube(w, h, d), new THREE.MeshBasicMaterial({color}));
+  m.position.set(x, y, z); level.add(m); return m;
+}
+const buttons3d = [];
+function button(mesh3d, action) { buttons3d.push({mesh: mesh3d, action, inside: false}); }
+function screen(w, h, x, y, z, rotY) {
+  const c = document.createElement('canvas'); c.width = 512; c.height = Math.round(512 * h / w);
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({map: tex}));
+  m.position.set(x, y, z); m.rotation.y = rotY; level.add(m);
+  return lines => {
+    const k = c.getContext('2d');
+    k.fillStyle = '#0c1118'; k.fillRect(0, 0, c.width, c.height);
+    k.textAlign = 'center'; k.textBaseline = 'middle';
+    lines.forEach(([text, py, size, col]) => { k.fillStyle = col || '#fff'; k.font = `bold ${size}px sans-serif`; k.fillText(text, c.width / 2, c.height * py); });
+    tex.needsUpdate = true;
+  };
+}
+
+scene.background = new THREE.Color(0x07090d);
+scene.fog = new THREE.Fog(0x07090d, 18, 45);
+level.add(new THREE.HemisphereLight(0xd8e2f0, 0x3a302a, 1.7));
+for (const [x, z, c, p] of [[0, 0, 0xfff2dd, 30], [-6, -7, 0xff3322, 20], [7, 6, 0xff3322, 20]]) {
+  const l = new THREE.PointLight(c, p, 14); l.position.set(x, 4.5, z); level.add(l);
+}
+mesh(new THREE.PlaneGeometry(22, 22), 0x4b4743, level).rotation.x = -Math.PI / 2;
+for (const s of [-1, 1]) {
+  box(s * 10.5, 4, 0, 1, 8, 22, 0x5d5852); box(0, 4, s * 10.5, 22, 8, 1, 0x56514c);
+  box(s * 9.96, 0.7, 0, 0.06, 1.4, 20, 0x23544f, false); box(0, 0.7, s * 9.96, 20, 1.4, 0.06, 0x23544f, false);
+  // balkonlar ve sarı korkuluk
+  box(0, 3.4, s * 8.9, 20, 0.35, 2.2, 0x6a655f);
+  box(0, 4.45, s * 7.85, 20, 0.08, 0.08, 0xc9a227);
+  for (let x = -9; x <= 9; x += 2) box(x, 4, s * 7.85, 0.08, 0.9, 0.08, 0xc9a227);
+  for (const x of [-6, 6]) { cyl(x, s * 6.5, 0.45, 0, 6.5, 0x77716a); glow(x, 5.6, s * 6.02, 0.25, 0.25, 0.05, 0xff3b25); }
+  for (const z of [-4, 4]) glow(s * 4, 6.8, z, 2.4, 0.12, 0.3, 0xf4f7ff);
+  box(s * 8.3, 7, 0, 0.5, 0.5, 20, 0x3d3a36, false);
+}
+// köşelerde tırmanma kasaları
+for (const [x, z] of [[-8.5, -6], [8.5, 6]]) {
+  box(x, 0.45, z, 1.2, 0.9, 1.2, 0x7a5a32); box(x, 0.95, z + (z < 0 ? -1.2 : 1.2), 1.2, 1.9, 1.2, 0x6b4e2b);
+}
+// banklar
+box(-4, 0.25, 7, 3, 0.5, 0.7, 0x4a3524); box(4, 0.25, -7, 3, 0.5, 0.7, 0x4a3524);
+
+// Orta: renk ekranı
+cyl(0, -3.2, 1.5, 0, 0.3, 0x6f6962);
+box(0, 1.0, -3.6, 1.9, 1.5, 0.35, 0x8a847b);
+const colorScreen = screen(1.7, 0.55, 0, 1.45, -3.41, 0);
+colorScreen([['RENGİNİ SEÇ', 0.35, 62], ['Elinle renge dokun', 0.75, 36, '#8fd']]);
+const colors = [0xc4622d, 0x7a4a2a, 0xd93636, 0xf2a21b, 0x3fae4b, 0x1fb5c9, 0x2d58d6, 0x8a35c9, 0xf27ab8, 0x2b2b33];
+colors.forEach((c, i) => {
+  const m = glow((i % 5 - 2) * 0.32, 1.0 - Math.floor(i / 5) * 0.32, -3.38, 0.22, 0.22, 0.08, c);
+  button(m, () => { save.color = c; me.fur.color.setHex(c); mirror.fur.color.setHex(c); store(); });
+});
+
+// Sol duvar: günlük ödül
+const rewardScreen = screen(3, 1.8, -9.9, 2.1, -1, Math.PI / 2);
+const claimButton = glow(-9.85, 0.85, -1, 0.15, 0.4, 1.4, 0x2ecc71);
+const today = () => new Date().toLocaleDateString('sv');
+function drawReward() {
+  const done = save.day === today();
+  rewardScreen([['GÜNLÜK ÖDÜL', 0.18, 52, '#ffd23f'], ['Paran: ' + save.coins, 0.44, 46],
+    [done ? 'Bugünkü ödül alındı' : '+100 para seni bekliyor', 0.66, 34], [done ? 'Yarın yine gel' : 'Yeşil düğmeye dokun', 0.84, 30, '#8fd']]);
+  claimButton.material.color.setHex(done ? 0x555555 : 0x2ecc71);
+}
+button(claimButton, () => {
+  if (save.day === today()) return;
+  save.day = today(); save.coins += 100; store(); drawReward(); drawShop();
+});
+
+// Sağ duvar: kozmetik dükkanı
+const shopTitle = screen(3, 0.6, 9.9, 2.2, 0, -Math.PI / 2);
+const cards = items.map((it, i) => {
+  const z = (i % 3 - 1) * 1.25, y = 1.3 - Math.floor(i / 3) * 0.75;
+  const draw = screen(1.05, 0.38, 9.9, y - 0.33, z, -Math.PI / 2);
+  const plate = glow(9.88, y + 0.14, z, 0.08, 0.5, 0.8, 0x2a3544);
+  const model = new THREE.Group(); it.make(model);
+  model.position.set(9.65, y + 0.14 - (it.on === 'head' ? 0.16 : 0.05), z); model.rotation.y = Math.PI / 2; level.add(model);
+  button(plate, () => {
+    if (!save.owned.includes(it.id)) {
+      if (save.coins < it.price) return;
+      save.coins -= it.price; save.owned.push(it.id);
+    }
+    if (save.worn.includes(it.id)) save.worn = save.worn.filter(w => w !== it.id);
+    else { // kafaya tek şapka
+      const hats = ['kep', 'tac', 'silindir'];
+      if (hats.includes(it.id)) save.worn = save.worn.filter(w => !hats.includes(w));
+      save.worn.push(it.id);
+    }
+    store(); dress(me); dress(mirror); drawShop(); drawReward();
+  });
+  return {it, draw, plate};
+});
+function drawShop() {
+  shopTitle([['KOZMETİKLER', 0.35, 46, '#ffd23f'], ['Paran: ' + save.coins, 0.75, 30]]);
+  cards.forEach(({it, draw, plate}) => {
+    const worn = save.worn.includes(it.id), own = save.owned.includes(it.id);
+    draw([[it.name, 0.3, 64], [worn ? 'Takılı (çıkar)' : own ? 'Tak' : it.price + ' para', 0.74, 54, worn ? '#5f5' : '#8fd']]);
+    plate.material.color.setHex(worn ? 0x1f7a3f : 0x2a3544);
+  });
+}
+dress(me); dress(mirror); drawReward(); drawShop();
+
+function pressButtons(points) {
+  const b3 = new THREE.Box3();
+  for (const b of buttons3d) {
+    b3.setFromObject(b.mesh).expandByScalar(0.045);
+    const inside = points.some(p => b3.containsPoint(p));
+    if (inside && !b.inside) b.action();
+    b.inside = inside;
+  }
+}
+// telefonda/bilgisayarda dokunarak da basılır
+addEventListener('click', e => {
+  if (renderer.xr.isPresenting) return;
+  const ray = new THREE.Raycaster();
+  ray.setFromCamera(new THREE.Vector2(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2), camera);
+  const first = ray.intersectObjects(buttons3d.map(b => b.mesh))[0];
+  if (first) buttons3d.find(b => b.mesh === first.object).action();
+});
+
+// NPC maymun gezer
+const npc = makeMonkey(0x3f7fc4); scene.add(npc.g);
+const npcPos = new THREE.Vector3(3, 0, 2), npcGoal = npcPos.clone();
+let npcWait = 1, npcYaw = 0, npcStep = 0;
+function updateNpc(dt) {
+  const dir = npcGoal.clone().sub(npcPos), d = dir.length();
+  const walking = d >= 0.1;
+  if (!walking) {
+    npcWait -= dt;
+    if (npcWait <= 0) {
+      npcGoal.set(1.5 + Math.random() * 4, 0, Math.random() * 5 - 0.5);
+      npcWait = 1 + Math.random() * 3;
+    }
+  } else {
+    npcPos.addScaledVector(dir.normalize(), Math.min(d, dt * 0.9));
+    npcYaw = Math.atan2(-dir.x, -dir.z); npcStep += dt * 6;
+  }
+  npc.head.position.set(npcPos.x, 0.75 + (walking ? Math.abs(Math.sin(npcStep)) * 0.05 : 0), npcPos.z);
+  npc.head.rotation.y = npcYaw;
+  npc.hands.forEach((hand, i) => {
+    const s = i ? 1 : -1, swing = walking ? Math.sin(npcStep) * s : 0;
+    hand.position.set(s * 0.3, 0.08 + Math.max(0, swing) * 0.15, -0.28 - swing * 0.18).applyAxisAngle(up, npcYaw).add(npcPos);
+    hand.rotation.y = npcYaw;
+  });
+  poseMonkey(npc);
+}
+// manken: renk ekranının yanında sana bakar
+mirror.head.position.set(-2.4, 0.95, -3.2); mirror.head.rotation.y = Math.PI + 0.4;
+mirror.hands.forEach((h, i) => { h.position.set(-2.4 + (i ? -0.35 : 0.35), 0.35, -3.0); h.rotation.y = Math.PI; });
+poseMonkey(mirror);
+// Sabit nesneleri renge göre birleştir: çizim sayısı çok azalır
+function mergeStatic() {
+  const groups = new Map();
+  for (const m of [...level.children]) {
+    if (!m.isMesh || !m.material.isMeshLambertMaterial || m.material.transparent) continue;
+    const key = m.material.color.getHex();
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(m);
+  }
+  groups.forEach((list, color) => {
+    const parts = list.map(m => {
+      m.updateMatrix();
+      const geo = m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone();
+      geo.applyMatrix4(m.matrix);
+      level.remove(m); m.geometry.dispose();
+      return geo;
+    });
+    level.add(new THREE.Mesh(mergeGeometries(parts), mat(color)));
+    parts.forEach(p => p.dispose());
+  });
+}
+
+mergeStatic();
+let player = newPlayer(V(0, 0.3, 1));
+
+// ---------- Kontroller ve döngü ----------
+const controllers = [0, 1].map(i => {
+  const grip = renderer.xr.getControllerGrip(i), c = {grip, source: null};
+  grip.addEventListener('connected', e => c.source = e.data);
+  grip.addEventListener('disconnected', () => c.source = null);
+  rig.add(grip); return c;
+});
+let calib = null, turned = false, buttons = {};
+const pressed = (key, down) => { const was = buttons[key]; buttons[key] = down; return down && !was; };
+const keys = {};
+addEventListener('keydown', e => keys[e.code] = true);
+addEventListener('keyup', e => keys[e.code] = false);
+const ARM = 1.0, HEAD_HEIGHT = 1.0;
+const clock = new THREE.Clock();
+
+function frame() {
+  const dt = Math.min(clock.getDelta(), 1 / 45);
+  const xr = renderer.xr.isPresenting;
+  const headLocal = new THREE.Vector3(), headQ = new THREE.Quaternion();
+  const cam = camera;
+  headLocal.copy(cam.position); headQ.copy(cam.quaternion);
+  if (xr && calib === null && headLocal.y > 0.4) calib = headLocal.y;
+
+  // kafa, oyuncu noktasına göre
+  const rotate = v => v.applyAxisAngle(up, rig.rotation.y);
+  const headOff = rotate(new THREE.Vector3(headLocal.x, 0, headLocal.z));
+  headOff.y = xr ? HEAD_HEIGHT + headLocal.y - (calib ?? headLocal.y) : HEAD_HEIGHT;
+
+  const handInput = [], handQ = [];
+  const used = new Set();
+  for (let i = 0; i < 2; i++) {
+    const side = i ? 'right' : 'left';
+    const c = controllers.find(c => c.source?.handedness === side);
+    let off, rot, grip = false;
+    if (xr && c) {
+      used.add(side);
+      const shoulder = headLocal.clone().add(new THREE.Vector3(0, -0.25, 0));
+      const local = c.grip.position.clone().sub(shoulder).multiplyScalar(ARM).add(shoulder).sub(headLocal);
+      off = rotate(local).add(headOff);
+      rot = rig.quaternion.clone().multiply(c.grip.quaternion);
+      const pad = c.source.gamepad;
+      if (pad) {
+        grip = !!pad.buttons[1]?.pressed;
+        const stick = pad.axes[2] || 0;
+        if (side === 'right') {
+          if (Math.abs(stick) > 0.7 && !turned) {
+            // kafanın etrafında dön
+            const before = rotate(new THREE.Vector3(headLocal.x, 0, headLocal.z));
+            rig.rotation.y -= Math.sign(stick) * Math.PI / 6;
+            const after = rotate(new THREE.Vector3(headLocal.x, 0, headLocal.z));
+            player.pos.x += before.x - after.x; player.pos.z += before.z - after.z;
+            player.hands.forEach(h => { h.anchor = null; h.last = null; });
+            turned = true;
+          } else if (Math.abs(stick) < 0.3) turned = false;
+          if (pressed('a', !!pad.buttons[4]?.pressed)) calib = headLocal.y;
+        }
+      }
+    } else {
+      off = rotate(new THREE.Vector3(i ? 0.3 : -0.3, -0.35, -0.45)).add(headOff);
+      if (!xr) off.applyAxisAngle(up, 0);
+      rot = rig.quaternion.clone();
+    }
+    handInput.push({offset: V(off.x, off.y, off.z), grip}); handQ.push(rot);
+  }
+
+  if (!xr) { // bilgisayarda bakınma: WASD + ok tuşları
+    if (keys.ArrowLeft) rig.rotation.y += dt * 2;
+    if (keys.ArrowRight) rig.rotation.y -= dt * 2;
+    const f = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0), s = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
+    const dir = rotate(new THREE.Vector3(s, 0, -f)).multiplyScalar(4);
+    if (f || s) { player.vel.x = dir.x; player.vel.z = dir.z; }
+    if (keys.Space && Math.abs(player.vel.y) < 0.5) player.vel.y = 5;
+    handInput.forEach(h => h.offset.y += 0.2);
+  }
+
+  // takip kaybolursa o el yüzeye yapışmasın
+  if (xr) for (let i = 0; i < 2; i++) if (!used.has(i ? 'right' : 'left')) handInput[i].offset = V(headOff.x, headOff.y - 0.3, headOff.z);
+
+  const wasAnchored = player.hands.map(h => !!h.anchor);
+  step(player, world, {head: V(headOff.x, headOff.y, headOff.z), hands: handInput}, dt);
+  // dünyadan düşerse başa dön
+  if (Math.hypot(player.pos.x, player.pos.z) > 18 || player.pos.y > 12) player = newPlayer(V(0, 0.5, 0));
+
+  rig.position.set(player.pos.x + headOff.x, player.pos.y + headOff.y, player.pos.z + headOff.z)
+    .sub(rotate(headLocal.clone()));
+  if (!xr) rig.position.set(player.pos.x, player.pos.y + HEAD_HEIGHT - 1.5, player.pos.z);
+
+  me.head.position.set(player.pos.x + headOff.x, player.pos.y + headOff.y, player.pos.z + headOff.z);
+  me.head.quaternion.copy(rig.quaternion).multiply(headQ);
+  for (let i = 0; i < 2; i++) {
+    const h = player.hands[i], free = handInput[i].offset;
+    const pos = h.anchor || resolve(world, V(player.pos.x + free.x, player.pos.y + free.y, player.pos.z + free.z), 0.09).pos;
+    me.hands[i].position.set(pos.x, pos.y, pos.z);
+    me.hands[i].quaternion.copy(handQ[i]);
+    if (h.anchor && !wasAnchored[i]) controllers.find(c => c.source?.handedness === (i ? 'right' : 'left'))
+      ?.source.gamepad?.hapticActuators?.[0]?.pulse(0.4, 30);
+  }
+  poseMonkey(me);
+  if (xr) pressButtons(me.hands.map(h => h.position));
+  updateNpc(dt);
+  renderer.render(scene, camera);
+}
+
+document.body.appendChild(VRButton.createButton(renderer));
+renderer.xr.addEventListener('sessionstart', () => { calib = null; });
+renderer.setAnimationLoop(frame);
+window.ready = true;
+document.getElementById('status').textContent = 'Oyun hazır (v5). VR düğmesine bas.';
+</script>
+</body>
+</html>
